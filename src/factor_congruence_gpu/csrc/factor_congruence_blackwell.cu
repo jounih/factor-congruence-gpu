@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <math.h>
 
-// Single-cycle Blackwell PTX 3-input arbitrary Boolean LUT (`lop3.b32`):
+// Single-cycle CUDA PTX 3-input arbitrary Boolean LUT (`lop3.b32`, SM_50+):
 //   imm8 = 0xFE -> a | b | c  (any-event sieve)
 //   imm8 = 0x80 -> a & b & c  (triple-catastrophe: merger + ejection + swap!)
 //   imm8 = 0xE8 -> maj(a,b,c) (at least 2 of 3 catastrophic flags!)
@@ -14,7 +14,7 @@ __device__ __forceinline__ uint32_t ptx_lop3(uint32_t a, uint32_t b, uint32_t c)
     return d;
 }
 
-// Fast splitmix64 PRNG for zero-PCIe on-GPU population generation
+// Fast splitmix64 PRNG + full-avalanche stream mixer (prevents Weyl-step collisions!)
 __device__ __forceinline__ uint64_t splitmix64(uint64_t &x) {
     uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -22,24 +22,32 @@ __device__ __forceinline__ uint64_t splitmix64(uint64_t &x) {
     return z ^ (z >> 31);
 }
 
+__device__ __forceinline__ uint64_t seed_mix_cuda(uint64_t seed_base, uint64_t tid) {
+    uint64_t s = seed_base ^ 0x243f6a8885a308d3ULL;
+    uint64_t h1 = splitmix64(s) ^ (tid + 1ULL);
+    uint64_t h2 = splitmix64(h1) ^ ((tid + 1ULL) * 0xbf58476d1ce4e5b9ULL);
+    return splitmix64(h2);
+}
+
 __device__ __forceinline__ float rand_u01(uint64_t &rng) {
-    return (float)(splitmix64(rng) >> 40) * (1.0f / 16777216.0f);
+    return ((float)(splitmix64(rng) >> 32) + 0.5f) * (1.0f / 4294967296.0f);
 }
 
 __device__ __forceinline__ float fast_clamp(float x, float lo, float hi) {
     return fminf(fmaxf(x, lo), hi);
 }
 
-// Matrix-free sparse generator + Taylor-m exponential directly on factor V = [E; W] (18 floats!)
+// Matrix-free sparse generator + 4th-order Taylor polynomial directly on factor V = [E; W] (18 floats!)
 // Uses exact shift L_tilde = L + beta * I_6 = [[diag(h+beta), diag(s)], [F, 0]]!
 // Scalar e^{-beta*t} cancels IDENTICALLY under positive diagonal normalization D!
-// Only 153 FMAs for exact degree-4 matrix exponential (9.15x fewer FLOPs than dense 6x6!)
+// Only 153 FMAs for 4th-order Taylor step (9.15x fewer FLOPs than dense 6x6!)
 template<int ORDER>
 __device__ __forceinline__ void factor_congruence_substep(
     const float E_in[9],
     const float W_in[9],
     const float s_eval[3],
     float g_eval,
+    float lu_eval,
     const float DC[9],
     float eps_gr,
     float eps_j2,
@@ -55,7 +63,7 @@ __device__ __forceinline__ void factor_congruence_substep(
     float &g_out,
     float &alpha_out
 ) {
-    // 1. Evaluate generator at (E_in, W_in, s_eval, g_eval)
+    // 1. Evaluate generator at (E_in, W_in, s_eval, g_eval, lu_eval)
     float ew0 = E_in[0]*W_in[0] + E_in[1]*W_in[1] + E_in[2]*W_in[2];
     float ew1 = E_in[3]*W_in[3] + E_in[4]*W_in[4] + E_in[5]*W_in[5];
     float ew2 = E_in[6]*W_in[6] + E_in[7]*W_in[7] + E_in[8]*W_in[8];
@@ -66,10 +74,12 @@ __device__ __forceinline__ void factor_congruence_substep(
     float alpha = fmaf(s_eval[0], h0, fmaf(s_eval[1], h1, s_eval[2] * h2));
     alpha_out = alpha;
 
-    // Optional GR (1/r^3) + oblateness (1/r^4) radial perturbations fused in-register!
-    float r0 = g_eval * s_eval[0] * s_eval[0] * fmaf(s_eval[0], fmaf(eps_j2, s_eval[0], eps_gr), 1.0f);
-    float r1 = g_eval * s_eval[1] * s_eval[1] * fmaf(s_eval[1], fmaf(eps_j2, s_eval[1], eps_gr), 1.0f);
-    float r2 = g_eval * s_eval[2] * s_eval[2] * fmaf(s_eval[2], fmaf(eps_j2, s_eval[2], eps_gr), 1.0f);
+    // Optional physical GR (1/r^3) + oblateness (1/r^4) radial perturbations: 1/r_p = exp(LU) * s_p!
+    float U = (eps_gr != 0.0f || eps_j2 != 0.0f) ? __expf(fast_clamp(lu_eval, -20.0f, 20.0f)) : 1.0f;
+    float u0 = U * s_eval[0], u1 = U * s_eval[1], u2 = U * s_eval[2];
+    float r0 = g_eval * s_eval[0] * s_eval[0] * fmaf(u0, fmaf(eps_j2, u0, eps_gr), 1.0f);
+    float r1 = g_eval * s_eval[1] * s_eval[1] * fmaf(u1, fmaf(eps_j2, u1, eps_gr), 1.0f);
+    float r2 = g_eval * s_eval[2] * s_eval[2] * fmaf(u2, fmaf(eps_j2, u2, eps_gr), 1.0f);
 
     float F0 = DC[0]*r0, F1 = DC[1]*r1, F2 = DC[2]*r2;
     float F3 = DC[3]*r0, F4 = DC[4]*r1, F5 = DC[5]*r2;
@@ -239,10 +249,11 @@ void factor_congruence_soa_kernel(
 
     for (uint32_t step = 0; step < n_steps; ++step) {
         float Em[9], Wm[9], sm[3], gm, a1;
-        factor_congruence_substep<3>(E, W, s, g, DC, eps_gr, eps_j2, half_dK,
+        factor_congruence_substep<3>(E, W, s, g, LU, DC, eps_gr, eps_j2, half_dK,
                                      E, W, s, g, 2.0f, Em, Wm, sm, gm, a1);
+        float LUm = fmaf(half_dK, a1, LU);
         float En[9], Wn[9], sn[3], gn, am;
-        factor_congruence_substep<4>(Em, Wm, sm, gm, DC, eps_gr, eps_j2, dK,
+        factor_congruence_substep<4>(Em, Wm, sm, gm, LUm, DC, eps_gr, eps_j2, dK,
                                      E, W, s, g, 4.0f, En, Wn, sn, gn, am);
         #pragma unroll
         for (int i = 0; i < 9; ++i) { E[i] = En[i]; W[i] = Wn[i]; }
@@ -319,7 +330,7 @@ void ligo_catalog_b200_kernel(
     float LU = 0.0f;
 
     if (active) {
-        uint64_t rng = seed_base ^ ((uint64_t)tid * 0x9e3779b97f4a7c15ULL + 1ULL);
+        uint64_t rng = seed_mix_cuda(seed_base, (uint64_t)tid);
 
         // Sample realistic LIGO/LISA star-cluster triple: 100:1 mass ratio + up to 10,000x hierarchy!
         float m0 = __expf(fmaf(rand_u01(rng), 4.6f, -2.3f));
@@ -397,10 +408,11 @@ void ligo_catalog_b200_kernel(
 
         for (uint32_t step = 0; step < n_steps; ++step) {
             float Em[9], Wm[9], sm[3], gm, a1;
-            factor_congruence_substep<3>(E, W, s, g, DC, eps_gr, 0.0f, half_dK,
+            factor_congruence_substep<3>(E, W, s, g, LU, DC, eps_gr, 0.0f, half_dK,
                                          E, W, s, g, 2.0f, Em, Wm, sm, gm, a1);
+            float LUm = fmaf(half_dK, a1, LU);
             float En[9], Wn[9], sn[3], gn, am;
-            factor_congruence_substep<4>(Em, Wm, sm, gm, DC, eps_gr, 0.0f, dK,
+            factor_congruence_substep<4>(Em, Wm, sm, gm, LUm, DC, eps_gr, 0.0f, dK,
                                          E, W, s, g, 4.0f, En, Wn, sn, gn, am);
             #pragma unroll
             for (int i = 0; i < 9; ++i) { E[i] = En[i]; W[i] = Wn[i]; }
@@ -485,16 +497,23 @@ double run_soa_bench(
     float s_eject_thr,
     int n_iters
 ) {
+    if (batch_size == 0u || n_iters <= 0) return 0.0;
     uint32_t stride = ((batch_size + 31u) / 32u) * 32u;
     size_t state_bytes = (size_t)26 * stride * sizeof(float);
     size_t flag_bytes  = (size_t)batch_size * sizeof(uint32_t);
 
     float *d_in = nullptr, *d_out = nullptr;
     uint32_t *d_flags = nullptr;
-    cudaMalloc(&d_in, state_bytes);
-    cudaMalloc(&d_out, state_bytes);
-    cudaMalloc(&d_flags, flag_bytes);
-    cudaMemcpy(d_in, h_in, state_bytes, cudaMemcpyHostToDevice);
+    if (cudaMalloc(&d_in, state_bytes) != cudaSuccess ||
+        cudaMalloc(&d_out, state_bytes) != cudaSuccess ||
+        cudaMalloc(&d_flags, flag_bytes) != cudaSuccess) {
+        cudaFree(d_in); cudaFree(d_out); cudaFree(d_flags);
+        return -1.0;
+    }
+    // Safe pitched 2D transfer: prevents host heap over-read when batch_size % 32 != 0!
+    cudaMemcpy2D(d_in, (size_t)stride * sizeof(float),
+                 h_in, (size_t)batch_size * sizeof(float),
+                 (size_t)batch_size * sizeof(float), 26, cudaMemcpyHostToDevice);
 
     uint32_t threads = 256u;
     uint32_t blocks = (batch_size + threads - 1u) / threads;
@@ -517,7 +536,9 @@ double run_soa_bench(
     float ms = 0.0f;
     cudaEventElapsedTime(&ms, t0, t1);
 
-    cudaMemcpy(h_out, d_out, state_bytes, cudaMemcpyDeviceToHost);
+    cudaMemcpy2D(h_out, (size_t)batch_size * sizeof(float),
+                 d_out, (size_t)stride * sizeof(float),
+                 (size_t)batch_size * sizeof(float), 26, cudaMemcpyDeviceToHost);
     cudaMemcpy(h_flags, d_flags, flag_bytes, cudaMemcpyDeviceToHost);
 
     cudaEventDestroy(t0); cudaEventDestroy(t1);
@@ -539,6 +560,7 @@ double run_ligo_catalog_b200(
     uint32_t *h_hit_count,
     int n_iters
 ) {
+    if (n_orbits == 0u || n_iters <= 0) return 0.0;
     uint64_t *d_counters = nullptr;
     MergerHit *d_hits = nullptr;
     uint32_t *d_hcnt = nullptr;

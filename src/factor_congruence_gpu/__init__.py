@@ -4,6 +4,7 @@ from .blackwell_cuda import (
     get_blackwell_cuda_source,
 )
 from .metal_backend import (
+    audit_prng_stream_uniqueness,
     leo_conjunction_fp64_reference,
     leo_conjunction_screen,
     make_starlink_crossing_scenario,
@@ -13,6 +14,7 @@ from .metal_backend import (
 
 __all__ = [
     "BLACKWELL_CUDA_SOURCE_PATH",
+    "audit_prng_stream_uniqueness",
     "factor_congruence_step",
     "get_blackwell_cuda_source",
     "leo_conjunction_fp64_reference",

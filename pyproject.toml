@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "factor-congruence-gpu"
-version = "0.1.0"
+version = "0.1.1"
 description = "Matrix-free Factor-Congruence GPU kernels (Apple Metal + Blackwell SM_100a CUDA) for guaranteed-PSD correlation risk, certified LEO satellite conjunction screening, and unit-ball gravitational shape dynamics."
 readme = "README.md"
 license = { text = "MIT" }
