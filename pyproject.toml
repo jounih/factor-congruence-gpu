@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "factor-congruence-gpu"
+version = "0.1.0"
+description = "Matrix-free Factor-Congruence GPU kernels (Apple Metal + Blackwell SM_100a CUDA) for guaranteed-PSD correlation risk, certified LEO satellite conjunction screening, and unit-ball gravitational shape dynamics."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+factor_congruence_gpu = ["csrc/*.m", "csrc/*.cu"]
